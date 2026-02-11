@@ -246,8 +246,8 @@ export class FileSystemSpecService implements ISpecStore, ISpecExplorer {
   async saveSpec(spec: OpenAPIV3.Document, specId: string): Promise<void> {
     this.logger.debug({ specId }, "Persisting specification");
     try {
-      await this.ensureDirectory(this.dereferencedPath);
       const specPath = path.join(this.dereferencedPath, `${specId}.json`);
+      await fs.mkdir(path.dirname(specPath), { recursive: true });
       await fs.writeFile(specPath, JSON.stringify(spec, null, 2));
       this.specs[specId] = spec;
       this.specCache.set(specId, spec);

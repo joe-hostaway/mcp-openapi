@@ -1,6 +1,7 @@
 import fs from 'fs/promises';
+import os from 'os';
 import path from 'path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ISpecProcessor } from '../interfaces/ISpecProcessor';
 import { SpecScanResult } from '../interfaces/ISpecScanner';
 import { DefaultSpecScanner } from '../SpecScanner';
@@ -92,6 +93,106 @@ describe('DefaultSpecScanner', () => {
           expect(mockSpecProcessor.process).not.toHaveBeenCalledWith(result.spec);
         }
       }
+    });
+  });
+
+  describe('recursive scanning', () => {
+    let tmpDir: string;
+
+    const minimalSpec = JSON.stringify({
+      openapi: '3.0.0',
+      info: { title: 'Nested API', version: '1.0.0' },
+      paths: {},
+    });
+
+    const minimalSpecWithId = JSON.stringify({
+      openapi: '3.0.0',
+      info: { title: 'Custom ID API', version: '1.0.0', 'x-spec-id': 'my-custom-id' },
+      paths: {},
+    });
+
+    beforeAll(async () => {
+      tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'spec-scanner-test-'));
+      // Create nested directory structure
+      await fs.mkdir(path.join(tmpDir, 'payments'), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, 'users', 'v2'), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, '.hidden'), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, '_dereferenced'), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, 'node_modules', 'pkg'), { recursive: true });
+
+      // Top-level spec
+      await fs.writeFile(path.join(tmpDir, 'root-api.json'), minimalSpec);
+      // Nested specs
+      await fs.writeFile(path.join(tmpDir, 'payments', 'stripe.yaml'),
+        'openapi: "3.0.0"\ninfo:\n  title: Stripe API\n  version: "1.0.0"\npaths: {}\n');
+      await fs.writeFile(path.join(tmpDir, 'users', 'v2', 'api.json'), minimalSpecWithId);
+      // Specs in dirs that should be skipped
+      await fs.writeFile(path.join(tmpDir, '.hidden', 'secret.json'), minimalSpec);
+      await fs.writeFile(path.join(tmpDir, '_dereferenced', 'cached.json'), minimalSpec);
+      await fs.writeFile(path.join(tmpDir, 'node_modules', 'pkg', 'spec.json'), minimalSpec);
+      // Non-spec file in nested dir
+      await fs.writeFile(path.join(tmpDir, 'payments', 'README.md'), '# Payments');
+    });
+
+    afterAll(async () => {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    });
+
+    it('should discover specs in nested subdirectories', async () => {
+      const results: SpecScanResult[] = [];
+      for await (const result of specScanner.scan(tmpDir)) {
+        results.push(result);
+      }
+
+      const filenames = results.map(r => r.filename);
+      expect(filenames).toContain('root-api.json');
+      expect(filenames).toContain(path.join('payments', 'stripe.yaml'));
+      expect(filenames).toContain(path.join('users', 'v2', 'api.json'));
+    });
+
+    it('should use relative path as specId fallback for nested specs', async () => {
+      const results: SpecScanResult[] = [];
+      for await (const result of specScanner.scan(tmpDir)) {
+        results.push(result);
+      }
+
+      const stripeResult = results.find(r => r.filename === path.join('payments', 'stripe.yaml'));
+      expect(stripeResult).toBeDefined();
+      expect(stripeResult?.specId).toBe(path.join('payments', 'stripe.yaml'));
+    });
+
+    it('should use x-spec-id when present in nested specs', async () => {
+      const results: SpecScanResult[] = [];
+      for await (const result of specScanner.scan(tmpDir)) {
+        results.push(result);
+      }
+
+      const customIdResult = results.find(r => r.filename === path.join('users', 'v2', 'api.json'));
+      expect(customIdResult).toBeDefined();
+      expect(customIdResult?.specId).toBe('my-custom-id');
+    });
+
+    it('should skip hidden, underscore-prefixed, and node_modules directories', async () => {
+      const results: SpecScanResult[] = [];
+      for await (const result of specScanner.scan(tmpDir)) {
+        results.push(result);
+      }
+
+      const filenames = results.map(r => r.filename);
+      // Should NOT contain specs from skipped dirs
+      expect(filenames).not.toContain(path.join('.hidden', 'secret.json'));
+      expect(filenames).not.toContain(path.join('_dereferenced', 'cached.json'));
+      expect(filenames).not.toContain(path.join('node_modules', 'pkg', 'spec.json'));
+    });
+
+    it('should skip non-spec files in nested directories', async () => {
+      const results: SpecScanResult[] = [];
+      for await (const result of specScanner.scan(tmpDir)) {
+        results.push(result);
+      }
+
+      const filenames = results.map(r => r.filename);
+      expect(filenames).not.toContain(path.join('payments', 'README.md'));
     });
   });
 }); 

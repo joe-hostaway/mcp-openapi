@@ -33,7 +33,36 @@ export class DefaultSpecScanner implements ISpecScanner {
   constructor(private readonly specProcessor: ISpecProcessor) {}
 
   /**
-   * Scans a directory for OpenAPI specification files and yields processed results
+   * Recursively walks a directory tree, yielding file entries.
+   * Skips hidden directories, underscore-prefixed directories (e.g. _catalog, _dereferenced),
+   * and node_modules.
+   */
+  private async *walkDirectory(
+    basePath: string,
+    currentPath: string = basePath
+  ): AsyncGenerator<{ relativePath: string; fullPath: string }> {
+    const entries = await fs.readdir(currentPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(currentPath, entry.name);
+      if (entry.isDirectory()) {
+        if (
+          entry.name.startsWith(".") ||
+          entry.name.startsWith("_") ||
+          entry.name === "node_modules"
+        ) {
+          continue;
+        }
+        yield* this.walkDirectory(basePath, fullPath);
+      } else {
+        const relativePath = path.relative(basePath, fullPath);
+        yield { relativePath, fullPath };
+      }
+    }
+  }
+
+  /**
+   * Scans a directory for OpenAPI specification files and yields processed results.
+   * Recursively walks subdirectories.
    * @param folderPath - Path to the directory containing OpenAPI specs
    * @throws {SpecScanError} If the folder doesn't exist or isn't readable
    */
@@ -46,18 +75,18 @@ export class DefaultSpecScanner implements ISpecScanner {
     }
 
     try {
-      const files = await fs.readdir(folderPath);
-
-      for (const file of files) {
+      for await (const { relativePath, fullPath } of this.walkDirectory(
+        folderPath
+      )) {
         try {
-          const result = await this.processFile(folderPath, file);
+          const result = await this.processFile(fullPath, relativePath);
           if (result) {
             yield result;
           }
         } catch (error) {
           yield {
-            filename: file,
-            specId: file,
+            filename: relativePath,
+            specId: relativePath,
             spec: {} as OpenAPIV3.Document, // Empty spec for error cases
             error: error instanceof Error ? error : new Error(String(error)),
           };
@@ -74,46 +103,44 @@ export class DefaultSpecScanner implements ISpecScanner {
 
   /**
    * Processes a single OpenAPI specification file
-   * @param folderPath - Path to the directory containing the file
-   * @param filename - Name of the file to process
+   * @param fullPath - Absolute path to the file
+   * @param relativePath - Path relative to the scanned base directory (used as filename and specId fallback)
    * @returns The processed spec result or null if the file type is invalid
    * @throws {SpecScanError} If there's an error processing the file
    */
   private async processFile(
-    folderPath: string,
-    filename: string
+    fullPath: string,
+    relativePath: string
   ): Promise<SpecScanResult | null> {
-    const fileType = this.getFileType(filename);
+    const fileType = this.getFileType(fullPath);
     if (fileType === "invalid") {
       return null;
     }
 
-    const filePath = path.join(folderPath, filename);
-
     try {
-      const content = await fs.readFile(filePath, "utf-8");
+      const content = await fs.readFile(fullPath, "utf-8");
       const specObject = await this.parseSpec(content, fileType);
 
       // Validate basic spec structure
       if (!this.isValidSpecObject(specObject)) {
         throw new SpecScanError(
           "Invalid OpenAPI specification format",
-          filename
+          relativePath
         );
       }
 
-      const specId = this.extractSpecId(specObject, filename);
+      const specId = this.extractSpecId(specObject, relativePath);
       const processedSpec = await this.specProcessor.process(specObject);
 
       return {
-        filename,
+        filename: relativePath,
         spec: processedSpec,
         specId,
       };
     } catch (error) {
       throw new SpecScanError(
-        `Failed to process spec file: ${filename}`,
-        filename,
+        `Failed to process spec file: ${relativePath}`,
+        relativePath,
         error instanceof Error ? error : new Error(String(error))
       );
     }
